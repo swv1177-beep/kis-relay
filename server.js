@@ -23,6 +23,7 @@ const fs = require('fs');
 const path = require('path');
 
 const { KisClient } = require('./lib/kis');
+const { Screener } = require('./lib/screener');
 const { SubscriptionManager } = require('./lib/subs');
 const { ClientRelay } = require('./lib/relay');
 const { splitFrame } = require('./lib/parser');
@@ -45,6 +46,8 @@ const { trSetFor, trKeyFor } = require('./lib/session');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const MAX_SUBS = parseInt(process.env.KIS_MAX_SUBS || '3', 10);
+const SCREENER_ENABLED = process.env.SCREENER_ENABLED !== '0';
+const SCREENER_POLL_MS = parseInt(process.env.SCREENER_POLL_MS || '20000', 10);
 const startedAt = Date.now();
 
 const logger = {
@@ -145,6 +148,19 @@ const kis = new KisClient({
   },
 });
 
+// --- US small-cap surge screener (REST ranking poll, no websocket subs) -----
+// Reuses kis.getAccessToken()'s cache: no extra tokenP issuance, so it
+// cannot invalidate the token the v2 app holds. Polls only in the US
+// session (04:00-16:00 ET); hits at GET /screener. See lib/screener.js.
+const screener = new Screener({
+  kis,
+  logger,
+  pollMs: SCREENER_POLL_MS,
+  onHit: (hit) => {
+    logger.log(`[screener] HIT ${hit.symb} $${hit.price} +${hit.rate}% (${hit.excd})`);
+  },
+});
+
 // --- HTTP server: /health + info -------------------------------------------
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -161,6 +177,11 @@ const server = http.createServer((req, res) => {
       reconnects: kis.stats.reconnects,
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
     }));
+    return;
+  }
+  if (url.pathname === '/screener') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ enabled: SCREENER_ENABLED, ...screener.snapshot() }));
     return;
   }
   res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -199,6 +220,10 @@ server.listen(PORT, () => {
     logger.log('[relay] WARNING: KIS_APP_KEY / KIS_APP_SECRET are not set. Set them in Render env vars; the relay serves /health and waits for clients meanwhile.');
   }
   kis.connect();
+  if (SCREENER_ENABLED) {
+    screener.start();
+    logger.log(`[screener] started, poll every ${SCREENER_POLL_MS}ms in US session (GET /screener for hits)`);
+  }
 });
 
 process.on('SIGTERM', () => {
